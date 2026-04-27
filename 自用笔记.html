@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>加密同步笔记</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, sans-serif; background: #f5f5f5; color: #333; }
+    .container { max-width: 600px; margin: 0 auto; padding: 16px; }
+    .hidden { display: none !important; }
+    h2 { margin: 16px 0 8px; }
+    input, textarea, button { font-size: 16px; padding: 10px; width: 100%; margin: 6px 0; border-radius: 8px; border: 1px solid #ccc; }
+    button { background: #007aff; color: white; border: none; font-weight: bold; cursor: pointer; }
+    button.danger { background: #ff3b30; }
+    .note-item { background: white; padding: 12px; border-radius: 8px; margin: 8px 0; box-shadow: 0 1px 3px rgba(0,0,0,0.1); display: flex; justify-content: space-between; align-items: center; }
+    .note-title { font-weight: 600; margin-bottom: 4px; }
+    .note-time { font-size: 12px; color: #888; }
+    .btn-sm { width: auto; padding: 6px 12px; font-size: 14px; margin-left: 8px; }
+    .flex-row { display: flex; gap: 8px; }
+    .status { font-size: 14px; color: #666; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- 解锁界面 -->
+    <div id="lockScreen">
+      <h2>🔐 输入密码解锁笔记</h2>
+      <input type="password" id="passwordInput" placeholder="设置或输入你的密码" />
+      <button onclick="unlock()">解锁 / 创建笔记本</button>
+      <p id="lockMsg" class="status"></p>
+    </div>
+
+    <!-- 笔记主界面 -->
+    <div id="noteScreen" class="hidden">
+      <div class="flex-row">
+        <button onclick="showEditor()" style="flex:1;">+ 新建笔记</button>
+        <button class="danger btn-sm" onclick="lock()">🔒 锁定</button>
+      </div>
+      <div id="noteList"></div>
+      <p id="syncStatus" class="status">⚡ 实时同步中…</p>
+    </div>
+
+    <!-- 编辑界面 -->
+    <div id="editorScreen" class="hidden">
+      <h2 id="editorTitle">新建笔记</h2>
+      <input type="text" id="titleInput" placeholder="笔记标题" />
+      <textarea id="contentInput" rows="10" placeholder="笔记内容…"></textarea>
+      <div class="flex-row">
+        <button onclick="saveNote()" style="flex:1;">保存</button>
+        <button onclick="cancelEdit()" class="danger" style="flex:1;">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 引入 Gun.js -->
+  <script src="https://cdn.jsdelivr.net/npm/gun@0.2020.1236/gun.js"></script>
+
+  <script>
+    // ---------- 全局变量 ----------
+    const gun = Gun(['https://gun-manhattan.herokuapp.com/gun']); // 公共中继
+    const notesNode = gun.get('encrypted-notes-v1'); // 存放加密数据的节点
+    let currentPassword = null;       // 当前密码
+    let currentKey = null;           // AES-GCM 密钥
+    let notes = [];                  // 当前解密后的笔记数组
+    let currentEncryptedPayload = '';// 最近一次上传的密文字符串（用于去重）
+    let editingNoteId = null;        // 正在编辑的笔记 id（null 为新建）
+
+    // ---------- 工具函数：Base64 转换 ----------
+    function arrayBufferToBase64(buffer) {
+      let binary = '';
+      const bytes = new Uint8Array(buffer);
+      bytes.forEach(b => binary += String.fromCharCode(b));
+      return btoa(binary);
+    }
+    function base64ToArrayBuffer(base64) {
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes.buffer;
+    }
+
+    // ---------- 加密/解密 ----------
+    async function deriveKey(password, salt) {
+      const enc = new TextEncoder();
+      const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt: salt, iterations: 100000, hash: 'SHA-256' },
+        keyMaterial,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      );
+    }
+
+    async function encryptData(dataObj, password) {
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const key = await deriveKey(password, salt);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const enc = new TextEncoder();
+      const ciphertext = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: iv },
+        key,
+        enc.encode(JSON.stringify(dataObj))
+      );
+      return {
+        ciphertext: arrayBufferToBase64(ciphertext),
+        iv: arrayBufferToBase64(iv),
+        salt: arrayBufferToBase64(salt)
+      };
+    }
+
+    async function decryptData(encryptedObj, password) {
+      const { ciphertext, iv, salt } = encryptedObj;
+      const key = await deriveKey(password, base64ToArrayBuffer(salt));
+      const plainBuffer = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: base64ToArrayBuffer(iv) },
+        key,
+        base64ToArrayBuffer(ciphertext)
+      );
+      const dec = new TextDecoder();
+      return JSON.parse(dec.decode(plainBuffer));
+    }
+
+    // ---------- 同步控制 ----------
+    function loadAndSync() {
+      notesNode.on(async (data) => {
+        if (!data) return;
+        const payloadStr = JSON.stringify(data);
+        // 如果是自己刚刚上传的，忽略
+        if (payloadStr === currentEncryptedPayload) return;
+        if (!currentPassword) return;
+        try {
+          const decrypted = await decryptData(data, currentPassword);
+          if (Array.isArray(decrypted)) {
+            notes = decrypted;
+            renderNotes();
+            setStatus('✅ 已从云端同步');
+          }
+        } catch (e) {
+          console.log('解密失败，密码不匹配或数据损坏', e);
+        }
+      });
+    }
+
+    async function saveToGun(newNotes) {
+      if (!currentPassword) return;
+      const encrypted = await encryptData(newNotes, currentPassword);
+      currentEncryptedPayload = JSON.stringify(encrypted);
+      notesNode.put(encrypted);
+      setStatus('☁️ 已加密上传');
+    }
+
+    // ---------- UI 渲染 ----------
+    function renderNotes() {
+      const list = document.getElementById('noteList');
+      if (notes.length === 0) {
+        list.innerHTML = '<p style="text-align:center;color:#888;">还没有笔记，点击上方新建</p>';
+        return;
+      }
+      list.innerHTML = notes.map(note => `
+        <div class="note-item" onclick="editNote('${note.id}')">
+          <div style="flex:1;">
+            <div class="note-title">${escapeHtml(note.title || '无标题')}</div>
+            <div class="note-time">${new Date(note.updatedAt).toLocaleString()}</div>
+          </div>
+          <button class="danger btn-sm" onclick="event.stopPropagation(); deleteNote('${note.id}')">删除</button>
+        </div>
+      `).join('');
+    }
+
+    function escapeHtml(str) {
+      const div = document.createElement('div');
+      div.textContent = str;
+      return div.innerHTML;
+    }
+
+    function setStatus(msg) {
+      document.getElementById('syncStatus').textContent = msg;
+    }
+
+    // ---------- 界面切换 ----------
+    function showMain() {
+      document.getElementById('lockScreen').classList.add('hidden');
+      document.getElementById('noteScreen').classList.remove('hidden');
+      document.getElementById('editorScreen').classList.add('hidden');
+    }
+
+    function showEditor(noteId = null) {
+      editingNoteId = noteId;
+      document.getElementById('noteScreen').classList.add('hidden');
+      document.getElementById('editorScreen').classList.remove('hidden');
+      if (noteId) {
+        document.getElementById('editorTitle').textContent = '编辑笔记';
+        const note = notes.find(n => n.id === noteId);
+        if (note) {
+          document.getElementById('titleInput').value = note.title || '';
+          document.getElementById('contentInput').value = note.content || '';
+        }
+      } else {
+        document.getElementById('editorTitle').textContent = '新建笔记';
+        document.getElementById('titleInput').value = '';
+        document.getElementById('contentInput').value = '';
+      }
+    }
+
+    function cancelEdit() {
+      document.getElementById('editorScreen').classList.add('hidden');
+      document.getElementById('noteScreen').classList.remove('hidden');
+    }
+
+    // ---------- 笔记操作 ----------
+    async function saveNote() {
+      const title = document.getElementById('titleInput').value.trim();
+      const content = document.getElementById('contentInput').value.trim();
+      if (!title && !content) return alert('至少输入标题或内容');
+      const now = Date.now();
+      if (editingNoteId) {
+        const idx = notes.findIndex(n => n.id === editingNoteId);
+        if (idx !== -1) {
+          notes[idx].title = title;
+          notes[idx].content = content;
+          notes[idx].updatedAt = now;
+        }
+      } else {
+        notes.push({
+          id: 'note_' + now + '_' + Math.random().toString(36).substr(2, 9),
+          title, content,
+          createdAt: now,
+          updatedAt: now
+        });
+      }
+      await saveToGun(notes);
+      cancelEdit();
+      renderNotes();
+    }
+
+    async function deleteNote(id) {
+      if (!confirm('确定删除这条笔记吗？')) return;
+      notes = notes.filter(n => n.id !== id);
+      await saveToGun(notes);
+      renderNotes();
+    }
+
+    window.editNote = (id) => showEditor(id);
+
+    // ---------- 解锁 / 锁定 ----------
+    async function unlock() {
+      const pwd = document.getElementById('passwordInput').value;
+      if (!pwd) return;
+      document.getElementById('lockMsg').textContent = '正在验证…';
+      
+      // 尝试从 gun 获取已有数据（本地或在线）
+      notesNode.once(async (data, key) => {
+        if (data) {
+          try {
+            notes = await decryptData(data, pwd);
+            currentPassword = pwd;
+            currentKey = null; // 我们直接用 password 加 salt 派生
+            showMain();
+            renderNotes();
+            setStatus('🔓 已解锁，开始同步');
+            currentEncryptedPayload = JSON.stringify(data); // 记录当前密文
+            loadAndSync(); // 开始监听远程变化
+          } catch (e) {
+            document.getElementById('lockMsg').textContent = '❌ 密码错误';
+          }
+        } else {
+          // 没有任何数据，询问是否创建新笔记本
+          if (confirm('未找到笔记本，用此密码创建新的加密笔记本吗？')) {
+            currentPassword = pwd;
+            notes = [];
+            await saveToGun(notes);
+            showMain();
+            renderNotes();
+            setStatus('🆕 新笔记本已创建');
+            loadAndSync();
+          } else {
+            document.getElementById('lockMsg').textContent = '已取消';
+          }
+        }
+      });
+    }
+
+    function lock() {
+      currentPassword = null;
+      notes = [];
+      currentEncryptedPayload = '';
+      document.getElementById('noteScreen').classList.add('hidden');
+      document.getElementById('editorScreen').classList.add('hidden');
+      document.getElementById('lockScreen').classList.remove('hidden');
+      document.getElementById('passwordInput').value = '';
+      document.getElementById('lockMsg').textContent = '';
+    }
+
+    // 绑定按钮
+    window.unlock = unlock;
+    window.lock = lock;
+    window.showEditor = () => showEditor(null);
+    window.saveNote = saveNote;
+    window.cancelEdit = cancelEdit;
+    window.deleteNote = deleteNote;
+  </script>
+</body>
+</html>
